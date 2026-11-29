@@ -14,7 +14,9 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if cast(str, a.cmd) == "plan":
         output = cast(str, a.output)
-        plan = make_plan(load_job(cast(str, a.job))); save_plan(plan, output)
+        try: plan = make_plan(load_job(cast(str, a.job)))
+        except ValueError as e: print(f"lsv2: job refused, nothing was planned\n{e}", file=sys.stderr); return 2
+        save_plan(plan, output)
         print(format_plan(plan)); print(f"\nplan written to {output}")
         return 0
     plan = load_plan(cast(str, a.plan)); print(format_plan(plan))

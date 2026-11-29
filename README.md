@@ -1,6 +1,6 @@
 # lidar_sweep_viewer2 (`lsv2`)
 
-Converts Waymo Open Dataset lidar sweeps into the video dataset that `LCAD-UFES/mae_st_lcad` trains on: each 20 s segment becomes short greyscale H.264 clips (by default 22 frames at 10 fps, 2650x64) of the TOP lidar range image. It reproduces, bit-exact, the range images that the first-generation pipeline `LCAD-UFES/lidar_sweep_viewer` ("lsv1") produced, and it replaces that pipeline. `CONTRIBUTING.md` covers the internals; `DESIGN.md` is the design record.
+Converts Waymo Open Dataset lidar sweeps into the video dataset that `LCAD-UFES/mae_st_lcad` trains on: each 20 s segment becomes short greyscale H.264 clips of the TOP lidar range image, all of the same number of frames (set in the job) and of the size the sweeps declare (2650x64 for Waymo). It reproduces, bit-exact, the range images that the first-generation pipeline `LCAD-UFES/lidar_sweep_viewer` ("lsv1") produced, and it replaces that pipeline. `CONTRIBUTING.md` covers the internals; `DESIGN.md` is the design record.
 
 ## What you need
 
@@ -31,9 +31,9 @@ python -m unittest discover -s tests -v
 
 # Input datasets
 
-`lsv2` does not know where segments come from. Between the job file and the processing pipeline sits a *source*: a module that answers three questions for a segment id, "where is it and how big is it", "is it in the cache", and optionally "how many frames does it have". Everything downstream (planning, the cache budget, the workers, the encoder) only ever sees the cache directory: a segment file that is complete there is ready to process, whatever put it there. This is what makes sources interchangeable. The job's `source.type` selects the module, and the rest of `source` is that module's own configuration.
+`lsv2` does not know where segments come from. Between the job file and the processing pipeline sits a *source*: a module that answers three questions for a segment id: "where is it and how big is it", "fetch it into the cache", and "let me read it in place" (so that `plan` can scan every sweep without downloading the segment). Everything downstream (planning, the cache budget, the workers, the encoder) only ever sees the cache directory: a segment file that is complete there is ready to process, whatever put it there. This is what makes sources interchangeable. The job's `source.type` selects the module, and the rest of `source` is that module's own configuration.
 
-`plan` uses the source to resolve every segment before anything is downloaded, which is how it reports exact byte sizes, frame counts and cache fitting. `run` uses it to fetch segments into the cache, one at a time by default, as the budget allows. A source never writes outside the cache directory and never deletes anything; deletion is the pipeline's decision, and it only deletes files it fetched itself.
+`plan` uses the source to resolve every segment before anything is downloaded, and reads in place only the timestamp and declared size of every sweep (a few kB per segment, ~2.5 s of HTTP latency, 16 segments at a time). That is how it reports exact byte sizes, frame counts and cache fitting, and how it guarantees that every frame of the job has the same size. `run` uses it to fetch segments into the cache, one at a time by default, as the budget allows. A source never writes outside the cache directory and never deletes anything; deletion is the pipeline's decision, and it only deletes files it fetched itself.
 
 One source exists today, `gcs`. Others (a local mirror, an offline cache-only mode, Perception v1 tfrecords) are additions to `lsv2/source/`, described in `CONTRIBUTING.md`; they would not change the job file beyond the `source` object.
 
@@ -81,7 +81,7 @@ lsv2 plan job.json -o plan.json    # resolves every segment at the source (exact
 ```
 
 
-This resolves the declarative job file into a plan the run step executes, saved as `plan.json`, and prints it: exact sizes, frame counts, how many downloads fit the cache and the time estimate. Nothing is downloaded and nothing is asked. Review it, then run it; `run` prints the plan again and asks for confirmation once.
+This resolves the declarative job file into a plan the run step executes, saved as `plan.json`, and prints it: exact sizes, frame counts, frame size and rate, how many downloads fit the cache and the time estimate. Nothing is downloaded and nothing is asked. `plan` refuses the whole job, and writes no plan, when the sweeps of the selected segments do not all declare the same size (frames of different sizes cannot share a model's tubelets): it names each offending segment and its offending sweeps, numbered in time order. It also refuses a job without `clip_frames`, and says how many sweeps the segments have (minimum and maximum) to help choose one. It warns, without refusing, when a segment has missing sweeps (an interval over 1.5x its median), since frames are then not evenly spaced in time. Review it, then run it; `run` prints the plan again and asks for confirmation once.
 
 ```sh
 lsv2 run plan.json                 # prints the plan, asks once, runs; --yes skips the question (tmux)
@@ -89,34 +89,38 @@ lsv2 run plan.json                 # prints the plan, asks once, runs; --yes ski
 
 ## How to write a job file
 
-`jobs/example.json` shows every key with the defaults, on the 8 segments of `jobs/segments.txt`. Paths may use `~` and `$VARS`; relative paths are relative to the job file. Keys:
+`jobs/example.json` shows every key, on the 8 segments of `jobs/segments.txt`. Paths may use `~` and `$VARS`; relative paths are relative to the job file. Keys:
 
 | key | meaning |
 |---|---|
 | `segments` | list of Waymo segment ids, or a path to a text file with one id per line (`jobs/segments.txt`) |
 | `cache_dir`, `cache_budget_bytes` | where segments wait for processing, and the most bytes `lsv2` may download into it at once |
 | `source` | see "Input datasets" |
-| `output_dir` | one flat folder for the clips, `index.csv` and `state/` |
+| `output_dir` | every conversion writes into its own folder inside it, `[<prefix>_]<timestamp>` (the time `plan` ran), holding the clips, `index.csv` and `state/` |
 | `cpu_workers`, `memory_budget_bytes` | processing workers; the memory budget divided by the measured peak per worker caps the count. `0` = no memory cap |
 | `gpu_budget` | must be `0`: no stage uses a GPU, and workers run with the GPU hidden |
 | `profile` | `lossless` (default) or `lsv1-compat`, see "Encoding profiles" |
 | `verify_lossless` | decode every lossless clip back and abort unless it is bit-exact (default `true`, costs milliseconds) |
 | `download_parallel` | concurrent downloads (default 1; one stream already saturates a home link) |
-| `clip_frames`, `fps` | frames per clip and frame rate (defaults 22 and 10, the lsv1 reference dataset). The frame size, 2650x64, is the Waymo TOP range image and is not a parameter; the grey mapping is the lsv1 formula and is not a parameter either |
-| `prefix` | prepended to every video name: for instance, `train` gives `train_<segment>_<clip>.mp4`. Default empty. Jobs with different prefixes or disjoint segments may share an `output_dir`; `index.csv` then lists all of them, which is how train/val/test slices are kept in one folder for the ML side's csvs |
+| `clip_frames` | required: the number of sweeps in every clip. Every clip has exactly that many; each segment's trailing remainder is dropped. Longer clips are how a downstream model gets room to sample shorter windows |
+| `fps` | the frame rate written in the video metadata; it changes nothing in the frames, which are consecutive sweeps whatever the rate. Optional: without it `lsv2` uses the rate the dataset or segment declares (Waymo: 10 Hz), else the rate measured from the sweep timestamps, else 10 |
+| (frame size) | not a key: it is what the sweeps declare, and `plan` checks that all of them agree. The grey mapping is the lsv1 formula and is not a parameter either |
+| `prefix` | names the conversion folder and is prepended to every video name: for instance, `train` gives `train_<timestamp>/train_<segment>_<clip>.mp4`. Default empty |
 
 
-`run` downloads the first segment alone, then keeps one download in flight while workers process what has arrived; a download starts only when its size fits the free cache budget, and a segment is deleted from the cache as soon as its clips are written (only if `lsv2` downloaded it). After the first segment the plan is re-printed with measured throughput, seconds per segment, peak worker memory and bytes per clip. The run is resumable: `state/<segment>.json` records every step, and a restarted `run` skips finished segments. For long runs use `tmux` and `tee`.
+`run` downloads the first segment alone, then keeps one download in flight while workers process what has arrived; a download starts only when its size fits the free cache budget, and a segment is deleted from the cache as soon as its clips are written (only if `lsv2` downloaded it). After the first segment the plan is re-printed with measured throughput, seconds per segment, peak worker memory and bytes per clip. The run is resumable: `state/<segment>.json` records every step, and a restarted `run` of the same `plan.json` continues in the same folder and skips finished segments; a new `plan` starts a new folder. For long runs use `tmux` and `tee`.
 
 Typical numbers on a 10 MB/s link: 17 s to download and 7 s to process one segment, so the run is download-bound and one or two workers are enough; peak worker memory is about 600 MB.
 
 ## Output contract
 
-- `[<prefix>_]<segment_id>_<clip>.mp4`: `clip_frames` consecutive sweeps of the segment in time order at `fps`, 2650x64 grey. The trailing partial clip of a segment is dropped (with 22-frame clips, a 198-frame segment gives 9 clips and 0 frames lost; 199 frames give 9 clips and 1 lost).
+Everything goes to `<output_dir>/[<prefix>_]<timestamp>/`:
+
+- `[<prefix>_]<segment_id>_<clip>.mp4`: `clip_frames` consecutive sweeps of the segment in time order, grey, of the size the sweeps declare (2650x64 for Waymo), tagged with `fps`. The trailing partial clip of a segment is dropped (with 20-frame clips, a 198-frame segment gives 9 clips and 18 frames lost).
 - `index.csv`: `video, segment, source, clip, first_timestamp_micros, last_timestamp_micros, profile, verified`.
 - `state/`: one JSON per segment (status, sizes, timings, clip sizes, errors). Safe to delete after the run.
 
-`lsv2` makes no train/val/test split and writes no `train.csv`: that is the ML side's job (`mae_st_lcad` builds its csvs, format `absolute_path label`, from a folder of videos). A split is one job per slice with disjoint segments and a distinguishing `prefix`.
+`lsv2` makes no train/val/test split and writes no `train.csv`: that is the ML side's job (`mae_st_lcad` builds its csvs, format `absolute_path label`, from a folder of videos). A split is one job per slice with disjoint segments and a distinguishing `prefix`; each slice gets its own folder.
 
 ## Encoding profiles
 

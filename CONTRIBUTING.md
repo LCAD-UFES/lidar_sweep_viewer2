@@ -9,18 +9,18 @@ lidar_sweep_viewer2/
   pyproject.toml          package metadata; entry point lsv2 = lsv2.cli:main
   lsv2/
     cli.py                argparse: `plan` and `run`
-    config.py             Job dataclass (every job key, defaults), domain constants, load_job() with validation
+    config.py             Job dataclass (every job key, defaults), render and estimate constants, load_job() with validation
     jsonio.py             from_dict(): the JSON boundary; checks every value against the dataclass annotation
-    planner.py            Segment, Calibration, Plan, Estimate, Measurement dataclasses; make_plan(), estimate(), calibrate(), format_plan(), save_plan()/load_plan()
+    planner.py            Segment, Calibration, Plan, Estimate, Measurement dataclasses; make_plan() (scan, refusals, fps, run folder), estimate(), calibrate(), format_plan(), save_plan()/load_plan()
     runner.py             Result dataclass; run(): the orchestrator; process_segment(): the worker; write_index()
     source/base.py        Source abstract interface, cache_path(), available()
     source/__init__.py    make_source() registry
-    source/gcs.py         GcsSource: Waymo bucket via google-cloud-storage
-    reader.py             top_range_frames(): parquet -> [(timestamp, range float32 [64, 2650])]
+    source/gcs.py         GcsSource: Waymo bucket via google-cloud-storage; open() reads by HTTP range requests
+    reader.py             Waymo v2 layout and DECLARED_HZ; scan(): parquet -> [(timestamp, height, width)] of every TOP sweep; top_range_frames(): parquet -> [(timestamp, range float32 [H, W])]
     render.py             render(): the lsv1 grey formula
     encoder.py            PROFILES, encode() (raw grey -> ffmpeg -> mp4), decode() (mp4 -> luma), ffmpeg_path()
     state.py              State dataclass; load()/save()/update(): one JSON per segment, atomic
-  tests/                  unittest: test_render, test_encoder, test_oracle (needs LSV2_ORACLE_PNG/PARQUET)
+  tests/                  unittest: test_render, test_encoder, test_planner (synthetic parquet: refusals, fps, a full run), test_oracle (needs LSV2_ORACLE_PNG/PARQUET)
   jobs/                   example.json, segments.txt
   _install/               conda.sh + deps.<host>.tsv: manifest-driven installer
   _bundle/                entry.py + build.sh: PyInstaller one-file executable
@@ -30,29 +30,30 @@ Control and data flow, from the job file to the clips:
 
 ```
 job.json ──load_job──▶ Job ──make_plan──▶ plan.json
-                              │  for each segment id:
+                              │  for each segment id, 16 at a time:
                               │    source.resolve(id) -> (object, size)
-                              │    source.frames(object) -> frame count
                               │    available(cache_dir, id, size) -> cached?
+                              │    reader.scan(cached file or source.open(object, size)) -> every sweep's (timestamp, H, W)
+                              │  refuse unless all sweeps share one size and clip_frames is set; fps; run folder
                               ▼
 plan.json ──run──▶ main loop (one thread)
      │   download thread(s): source.fetch(object, cache/<id>.parquet)      bounded by cache_budget_bytes
      │   worker process(es): process_segment(id, cache/<id>.parquet, ...)   bounded by cpu/memory budget
-     │        reader.top_range_frames(parquet) ─▶ render.render(range) ─▶ chunks of clip_frames
-     │        encoder.encode(chunk, out/<id>_<clip>.mp4, profile, fps) ─▶ [encoder.decode == chunk if lossless]
+     │        reader.top_range_frames(parquet, shape) ─▶ render.render(range) ─▶ chunks of clip_frames
+     │        encoder.encode(chunk, run/<id>_<clip>.mp4, profile, fps) ─▶ [encoder.decode == chunk if lossless]
      │   on worker completion: delete the parquet if the pipeline fetched it; state.update(done, rows=...)
-     │                         write_index(out) from all state files; after the first: planner.calibrate() + format_plan()
+     │                         write_index(run) from all state files; after the first: planner.calibrate() + format_plan()
      ▼
-out/<id>_<clip>.mp4, out/index.csv, out/state/<id>.json
+run = <output_dir>/[<prefix>_]<timestamp>: <id>_<clip>.mp4, index.csv, state/<id>.json
 ```
 
-What depends on what: `cli` -> `config`, `planner`, `runner`; `planner` -> `config`, `source`, `jsonio`; `runner` -> `source`, `reader`, `render`, `encoder`, `state`, `planner`, `jsonio`; `config` -> `encoder` (profile names), `jsonio`; `state` -> `jsonio`; `reader`, `render`, `source/gcs` -> `config` (constants). `encoder`, `jsonio` and `source/base` import nothing from the package, and `reader`, `render`, `encoder`, `state` do not import each other, so each can be tested alone.
+What depends on what: `cli` -> `config`, `planner`, `runner`; `planner` -> `config`, `source`, `reader`, `jsonio`; `runner` -> `source`, `reader`, `render`, `encoder`, `state`, `planner`, `jsonio`; `config` -> `encoder` (profile names), `jsonio`; `state` -> `jsonio`; `render` -> `config` (constants). `encoder`, `jsonio`, `reader` and `source` import nothing else from the package, and `reader`, `render`, `encoder`, `state` do not import each other, so each can be tested alone.
 
 Everything that crosses the JSON boundary (job file, plan file, state files) is a dataclass rebuilt with `jsonio.from_dict`, which validates each field against its annotation and names the offending key on failure. No `Any` survives past that boundary; the only untyped library, google-cloud-storage, is cast inside `source/gcs.py`.
 
 Run the tests with `python -m unittest discover -s tests -v`. The oracle test is the acceptance test for anything touching `reader.py` or `render.py`; the encoder round-trip test is the one for `encoder.py`.
 
-The type-checking bar is `basedpyright` reporting nothing, in the `recommended` mode pinned in `pyproject.toml` (`[tool.basedpyright]`); `basedpyright` and `pyarrow-stubs` are optional rows of the manifest. Two rules are disabled there with their reason; file-level pragmas exist only in `source/gcs.py` and `reader.py`, where the libraries' own types stop, and each says why.
+The type-checking bar is `basedpyright` reporting nothing, in the `recommended` mode pinned in `pyproject.toml` (`[tool.basedpyright]`); `basedpyright` and `pyarrow-stubs` are optional rows of the manifest. Two rules are disabled there with their reason; file-level pragmas exist only in `source/gcs.py`, `reader.py` and `tests/test_planner.py`, where the libraries' own types stop, and each says why.
 
 ## Adding a segment source
 
@@ -62,9 +63,11 @@ A source is a class in `lsv2/source/` implementing the abstract interface in `ls
 |---|---|
 | `resolve(segment_id) -> (object, size)` | `object` is a provenance string naming where the file comes from (it is written to `index.csv`); `size` is the exact byte count. Raise `FileNotFoundError` if the segment does not exist |
 | `fetch(object, dst)` | make `dst` complete, atomically: write to `dst + ".part"` and rename. Resumability across runs comes from the pipeline comparing the file size to `size`, so a partial file is simply fetched again |
-| `frames(object) -> int or None` | the frame count without fetching, when the source can tell cheaply; return `None` when it cannot and the planner uses an average |
+| `open(object, size) -> binary file` | a seekable read-only file over the object, without fetching it: `plan` reads only the parquet footer and the key and shape columns of every segment through it. Keep each read one request; latency, not volume, is the cost |
 
-The constructor receives every key of the job's `source` object except `type`, as keyword arguments. Register the class in `make_source` (`lsv2/source/__init__.py`) under a new `type` name. Nothing else changes: the planner, the cache budget, the workers and the encoder only see the cache directory and the `(object, size)` pairs. Use `source/gcs.py` as the model; it is 30 lines.
+The constructor receives every key of the job's `source` object except `type`, as keyword arguments. Register the class in `make_source` (`lsv2/source/__init__.py`) under a new `type` name. Nothing else changes: the planner, the cache budget, the workers and the encoder only see the cache directory, the `(object, size)` pairs and the files `open` gives. Use `source/gcs.py` as the model, or `DirSource` in `tests/test_planner.py` for a local directory.
+
+A dataset with another file layout also needs its own reader: `scan()`, `top_range_frames()` and `DECLARED_HZ` (the sweep rate the dataset declares, or `None` to use the measured one). Frame size never needs code: it is read from the sweeps.
 
 Candidates: a local mirror directory (`resolve` stats the file, `fetch` copies or hard-links); an offline cache-only source (`resolve` stats the cache itself, `fetch` is a no-op, for machines without bucket access); Perception v1 tfrecords (needs a TensorFlow-free reader: the TOP range image is a zlib-compressed `MatrixFloat` inside each `Frame` proto, and the file is ~1 GB per segment).
 

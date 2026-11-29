@@ -15,7 +15,7 @@
   "profile": "lossless",
   "verify_lossless": true,
   "download_parallel": 1,
-  "clip_frames": 22,
-  "fps": 10,
+  "clip_frames": 20,
+  "fps": null,
   "prefix": ""
 }

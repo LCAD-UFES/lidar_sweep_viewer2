@@ -1,15 +1,14 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 # google-cloud-storage and google-auth ship no type information; their results are cast at this boundary and nowhere else.
-import os, warnings
-from typing import BinaryIO, cast, override
+import io, os, warnings
+from typing import TYPE_CHECKING, BinaryIO, cast, override
 warnings.filterwarnings("ignore", module=r"google\.")   # user ADC carries no quota project; harmless for reads
 from google.auth import load_credentials_from_file
 from google.cloud import storage
 from google.cloud.storage.blob import Blob
 from google.cloud.storage.bucket import Bucket
-import pyarrow.parquet as pq
 from .base import Source
-from ..config import LASERS_PER_FRAME
+if TYPE_CHECKING: from _typeshed import WriteableBuffer
 
 FOLDERS = ("training", "validation", "testing")   # where the bucket keeps the file; not a dataset split (DESIGN.md)
 
@@ -35,6 +34,27 @@ class GcsSource(Source):
         os.replace(dst + ".part", dst)
 
     @override
-    def frames(self, obj: str) -> int | None:
-        # only the parquet footer is transferred; every frame has one row per laser
-        with cast(BinaryIO, cast(object, self._blob(obj).open("rb"))) as f: return pq.ParquetFile(f).metadata.num_rows // LASERS_PER_FRAME
+    def open(self, obj: str, size: int) -> BinaryIO: return io.BufferedReader(_Ranges(self._blob(obj), size))
+
+class _Ranges(io.RawIOBase):
+    # one HTTP range request per read: Blob.open() prefetches 40 MiB per seek, and scanning the few kB of key and shape
+    # columns of one segment took 18.6 s with it vs ~2.5 s (9 requests) like this (measured 2026-11-29)
+    def __init__(self, blob: Blob, size: int) -> None:
+        super().__init__(); self.blob: Blob = blob; self.size: int = size; self.pos: int = 0
+    @override
+    def readable(self) -> bool: return True
+    @override
+    def seekable(self) -> bool: return True
+    @override
+    def tell(self) -> int: return self.pos
+    @override
+    def seek(self, offset: int, whence: int = io.SEEK_SET, /) -> int:
+        self.pos = (0, self.pos, self.size)[whence] + offset
+        return self.pos
+    @override
+    def readinto(self, buffer: "WriteableBuffer", /) -> int:
+        n = min(memoryview(buffer).nbytes, self.size - self.pos)
+        if n <= 0: return 0
+        data = self.blob.download_as_bytes(start=self.pos, end=self.pos + n - 1)
+        memoryview(buffer).cast("B")[:len(data)] = data; self.pos += len(data)
+        return len(data)

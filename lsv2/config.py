@@ -5,13 +5,11 @@ from .encoder import PROFILES
 from .jsonio import from_dict
 
 METERS, LEVELS = 75.0, 256           # lsv1 utils.cpp::normalizar(meters=75) on 8-bit grey: the render contract, not a job option
-RI_HEIGHT, RI_WIDTH = 64, 2650       # Waymo TOP lidar range image (dataset.proto RangeImage)
-TOP_LASER, LASERS_PER_FRAME = 1, 5   # dataset.proto LaserName: TOP=1 of 5 lasers, one parquet row each per frame
-FRAMES_PER_SEGMENT_GUESS = 198       # ~20 s at 10 Hz; used only when the source cannot count frames
+FALLBACK_FPS = 10.0                  # video frame rate when neither the job nor the dataset declares one and the sweeps cannot be timed
 INITIAL_THROUGHPUT = 10.5e6          # B/s, a typical home link; replaced by calibration after the first segment
 INITIAL_SECONDS_PER_SEGMENT = 10.0   # guess; replaced by calibration
 INITIAL_WORKER_BYTES = float(1 << 30)   # conservative; replaced by measured max RSS
-INITIAL_BYTES_PER_CLIP: dict[str, float] = {"lossless": 300e3, "lsv1-compat": 100e3}   # order of magnitude; replaced by calibration
+INITIAL_BYTES_PER_PIXEL: dict[str, float] = {"lossless": 1.2e6 / (22 * 64 * 2650), "lsv1-compat": 0.77e6 / (22 * 64 * 2650)}   # DESIGN.md "Encoding facts" (22-frame 64x2650 clips); replaced by calibration
 
 @dataclass
 class Job:
@@ -26,9 +24,9 @@ class Job:
     profile: str = "lossless"
     verify_lossless: bool = True
     download_parallel: int = 1
-    clip_frames: int = 22            # lsv1 reference dataset: 22-frame clips
-    fps: int = 10                    # lsv1 reference dataset: 10 fps, the Waymo lidar sweep rate
-    prefix: str = ""                 # video name prefix, e.g. "train" -> train_<segment>_<clip>.mp4; lets slices share an output_dir
+    clip_frames: int | None = None   # required; None only so that plan can refuse it with the segments' lengths (planner.py)
+    fps: float | None = None         # video metadata only; None: what the dataset declares, else the sweeps' measured rate (planner.py)
+    prefix: str = ""                 # names the run folder <output_dir>/[<prefix>_]<timestamp> and prefixes every video name
 
 def _abspath(p: str, base: str) -> str: return os.path.abspath(os.path.join(base, os.path.expanduser(os.path.expandvars(p))))   # relative to the job file
 
@@ -46,7 +44,8 @@ def load_job(path: str) -> Job:
     if job.gpu_budget != 0: raise ValueError("gpu_budget must be 0: no stage uses a GPU")
     if job.profile not in PROFILES: raise ValueError(f"profile must be one of {sorted(PROFILES)}")
     if job.cpu_workers < 1 or job.download_parallel < 1: raise ValueError("cpu_workers and download_parallel must be >= 1")
-    if job.clip_frames < 1 or job.fps < 1: raise ValueError("clip_frames and fps must be >= 1")
+    if job.clip_frames is not None and job.clip_frames < 1: raise ValueError("clip_frames must be >= 1")
+    if job.fps is not None and job.fps <= 0: raise ValueError("fps must be > 0")
     if "/" in job.prefix or " " in job.prefix: raise ValueError("prefix must not contain '/' or spaces")
     if not job.segments: raise ValueError("segments is empty")
     if len(set(job.segments)) != len(job.segments): raise ValueError("segments has duplicates")

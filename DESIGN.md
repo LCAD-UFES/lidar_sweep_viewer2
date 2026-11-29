@@ -18,8 +18,8 @@ All inputs live in a single JSON file the user writes; nothing is passed as loos
 - `profile`: `lossless` (default) or `lsv1-compat`
 - `verify_lossless`: default true; decode every lossless clip back and assert bit-exactness
 - `download_parallel`: default 1 (a single stream already saturates a typical home link)
-- `clip_frames`, `fps` (added 2026-10-18 by request): defaults 22 and 10; the compat profile's keyint follows the clip length
-- `prefix` (added 2026-10-18 by request): video name prefix so disjoint slices (train/val/test) can share one `output_dir`; `index.csv` is rebuilt from every state file in the dir
+- `clip_frames`, `fps` (added 2026-10-18 by request; changed 2026-11-29, see below): `clip_frames` required, `fps` optional; the compat profile's keyint follows the clip length
+- `prefix` (added 2026-10-18 by request; changed 2026-11-29): names the conversion folder `<output_dir>/[<prefix>_]<timestamp>` and prefixes every video name
 
 The package is `lsv2`; the CLI entry point is `lsv2`.
 
@@ -29,7 +29,7 @@ The pipeline never owns authentication or knows how segments arrive. The cache d
 
 - `resolve(segment_id) -> (object, size)`: a provenance string and the exact byte size, used by `plan` for cache fitting and estimates
 - `fetch(object, dst)`: makes the file complete in the cache, atomically
-- `frames(object)`: optional; frame count without fetching, for exact clip counts in the plan
+- `open(object, size)`: random-access read without fetching (replaced the optional `frames(object)` on 2026-11-29), so that `plan` scans every sweep
 
 First and only module: runtime download from the Waymo GCS bucket, using a credentials file the user provides. The module boundary is designed so that future sources (local mirror, offline cache-only, other storage) plug in without touching planner, workers or encoder. Files already in the cache with the right size are used and never deleted; only files the pipeline fetched are deleted after processing.
 
@@ -43,16 +43,26 @@ No split of any kind: lsv2 converts point clouds to grey images to MP4 and stops
 ## Pipeline per segment (unit of work)
 
 1. download the segment into the cache (first segment alone, then overlapped with processing; a download starts only when its exact size fits the free cache budget)
-2. read the TOP lidar range image, first return, range channel, float32, for every frame
+2. read the TOP lidar range image, first return, range channel, float32, for every frame; every sweep must have the size the plan recorded
 3. render uint8 grey: `r < 0 -> 0`, else `trunc(255 - r * 256 / 75)`, clamped to [0, 255] (provenance: lsv1 `utils.cpp::normalizar`, `meters = 75`; the constant is computed in code)
-4. encode clips of `clip_frames` frames at `fps`, 2650x64; drop the trailing partial clip
+4. encode clips of `clip_frames` frames tagged with `fps`, at the size of the sweeps; drop the trailing partial clip
    - `lossless`: H.264 `-qp 0 -pix_fmt gray` (bit-exact through PyAV, verified per clip)
    - `lsv1-compat`: libx264 `-crf 23 -g <clip_frames> -pix_fmt yuv420p` with the grey values kept raw in luma (see "Encoding facts")
    - the encoder is written here; no external script is a dependency
 5. delete the segment from the cache if the pipeline fetched it, which frees budget for the next download
-6. append to `index.csv` in the output dir: video file, segment id, source object path, clip index, first and last `timestamp_micros`, profile, verified flag; videos are named `[<prefix>_]<segment_id>_<clip:03d>.mp4`
+6. append to `index.csv` in the conversion folder: video file, segment id, source object path, clip index, first and last `timestamp_micros`, profile, verified flag; videos are named `[<prefix>_]<segment_id>_<clip:03d>.mp4`
 
 Out of scope: `train.csv`/`val.csv`/`test.csv`. That is the ML side's job (`LCAD-UFES/mae_st_lcad` builds its csvs in the `absolute_path label` format from a folder of videos). The output contract is a flat folder of videos plus the provenance index.
+
+## Change of 2026-11-29 (corrective): frame size, clip length and rate come from the data and the job
+
+The frame size was a constant (64x2650) checked against every sweep, so any other dataset or sensor would fail segment by segment; the next datasets are not 64x2650. The default of 22 frames per clip was inherited from the lsv1 reference videos and has no reason of its own in a converter. Decisions:
+
+- Frame size is intrinsic to the data and not a job key. `plan` reads the timestamp and declared size of every TOP sweep of every segment (the key and shape columns only, through `Source.open`) and refuses the whole job if they are not all equal, naming each offending segment and its sweeps in time order: frames of different sizes would break the uniformity of the model's tubelets. `run` checks each sweep against the size recorded in the plan.
+- `clip_frames` is required and has no default; a job without it is refused with the minimum and maximum sweep count (and span in seconds) of its segments. Every clip has exactly `clip_frames` frames. Windowing or temporal augmentation is the downstream model's job: it asks for longer clips and samples within them.
+- `fps` is video metadata only; conversion ignores it. Precedence: the job's `fps`; else a rate the dataset or segment declares (Waymo declares 10 Hz in its paper, recorded in `reader.DECLARED_HZ`; no file field carries it); else the rate measured from the sweep timestamps (median interval); else 10. `plan` prints the measured rate and warns when the chosen one differs by over 1%, and warns about segments with missing sweeps (an interval over 1.5x the median). Measured on the 8 sample segments: 10.0012 Hz; segment `18403940760739364047_920_000_940_000` has a 300 ms gap.
+- Every conversion writes into its own folder `<output_dir>/[<prefix>_]<timestamp of the plan>`; a resumed `run` of the same plan continues there. This replaces slices sharing one flat folder and one `index.csv`.
+- Scanning is latency-bound: `Blob.open()` prefetches 40 MiB per seek (18.6 s per segment), plain HTTP range requests take ~2.5 s (9 requests), and `plan` looks at 16 segments at a time.
 
 ## Data source decision (resolved 2026-10-17)
 

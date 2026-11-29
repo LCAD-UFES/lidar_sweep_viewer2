@@ -23,13 +23,13 @@ def ffmpeg_path() -> str:
     if not p: raise FileNotFoundError("ffmpeg not on PATH")
     return p
 
-def encode(frames: Grey, path: str, profile: str, fps: int) -> int:
+def encode(frames: Grey, path: str, profile: str, fps: float) -> int:
     # frames: uint8 [n, H, W]; writes path atomically; returns file size in bytes
     frames = np.ascontiguousarray(frames, dtype=np.uint8)
     n, h, w = cast(tuple[int, int, int], frames.shape)
     tmp = f"{path}.part.mp4"
     cmd = [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}",
-           "-r", str(fps), "-i", "-", *[a.format(keyint=n) for a in PROFILES[profile]], "-y", tmp]
+           "-r", f"{fps:g}", "-i", "-", *[a.format(keyint=n) for a in PROFILES[profile]], "-y", tmp]
     _ = subprocess.run(cmd, input=frames.tobytes(), check=True)
     os.replace(tmp, path)
     return os.path.getsize(path)

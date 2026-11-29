@@ -1,17 +1,18 @@
 import os
 from abc import ABC, abstractmethod
+from typing import BinaryIO
 
 # Segment source interface (DESIGN.md "Segment source"): the cache dir is the only entry point of the pipeline.
 # resolve(sid) -> (object, size): a provenance string of where the file comes from and its exact byte size
 # fetch(object, dst): makes dst complete, atomically (write to dst + ".part", then rename)
-# frames(object) -> frame count without fetching, when the source can tell cheaply (exact clip counts in the plan); None if it cannot
+# open(object, size): random-access read of the file without fetching it, for the plan's scan of every sweep's shape and timestamp
 class Source(ABC):
     @abstractmethod
     def resolve(self, sid: str) -> tuple[str, int]: ...
     @abstractmethod
     def fetch(self, obj: str, dst: str) -> None: ...
     @abstractmethod
-    def frames(self, obj: str) -> int | None: ...
+    def open(self, obj: str, size: int) -> BinaryIO: ...
 
 def cache_path(cache_dir: str, sid: str) -> str: return os.path.join(cache_dir, f"{sid}.parquet")
 

@@ -27,10 +27,10 @@ class Result:   # what a worker reports for one segment; merged into its State
     clip_bytes: list[int]
     rows: list[IndexRow]
 
-def process_segment(sid: str, obj: str, path: str, output_dir: str, profile: str, verify: bool, clip_frames: int, fps: int, prefix: str) -> Result:
+def process_segment(sid: str, obj: str, path: str, output_dir: str, profile: str, verify: bool, clip_frames: int, shape: tuple[int, int], fps: float, prefix: str) -> Result:
     # worker process: parquet -> clips of clip_frames; the trailing partial clip is dropped (DESIGN.md)
     t0 = time.time()
-    frames = [(ts, render(r)) for ts, r in top_range_frames(path)]
+    frames = [(ts, render(r)) for ts, r in top_range_frames(path, shape)]
     n_clips = len(frames) // clip_frames
     rows: list[IndexRow] = []; clip_bytes: list[int] = []
     for c in range(n_clips):
@@ -50,7 +50,6 @@ def download(src: Source, obj: str, dst: str) -> float:
     return time.time() - t0
 
 def write_index(output_dir: str) -> None:
-    # every state file in the dir, not only this plan's: slices with different prefixes may share an output_dir
     rows: list[IndexRow] = []
     for p in sorted(glob.glob(os.path.join(output_dir, "state", "*.json"))):
         with open(p) as f: rows += from_dict(State, cast(object, json.load(f)), p).rows
@@ -61,11 +60,11 @@ def write_index(output_dir: str) -> None:
 
 def stamp() -> str: return time.strftime("%H:%M:%S")
 
-def run(plan: Plan, log: Log = print) -> Plan:
-    job = plan.job; out, cache = job.output_dir, job.cache_dir
+def run(plan: Plan, log: Log = print, src: Source | None = None) -> Plan:
+    job = plan.job; out, cache = plan.run_dir, job.cache_dir
     os.makedirs(out, exist_ok=True); os.makedirs(cache, exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = ""   # gpu_budget is 0 by contract: no worker may see a GPU
-    src = make_source(job.source)
+    source = src or make_source(job.source)   # src: injected by tests
     done = {s.id for s in plan.segments if state.load(out, s.id).status == "done"}
     ready: deque[Segment] = deque(); to_download: deque[Segment] = deque()
     for s in plan.segments:
@@ -84,12 +83,12 @@ def run(plan: Plan, log: Log = print) -> Plan:
             while to_download and len(dl_futs) < job.download_parallel and used + to_download[0].size <= job.cache_budget_bytes:
                 s = to_download.popleft(); used += s.size
                 state.update(out, s.id, status="downloading", object=s.object, size=s.size, downloaded_by_pipeline=True)
-                dl_futs[dl.submit(download, src, s.object, cache_path(cache, s.id))] = s
+                dl_futs[dl.submit(download, source, s.object, cache_path(cache, s.id))] = s
                 log(f"[{stamp()}] download  {s.id} ({s.size/1e6:.0f} MB)")
         def start_processing() -> None:
             while ready and len(pp_futs) < workers:
                 s = ready.popleft(); state.update(out, s.id, status="processing")
-                pp_futs[pp.submit(process_segment, s.id, s.object, cache_path(cache, s.id), out, job.profile, job.verify_lossless, job.clip_frames, job.fps, job.prefix)] = s
+                pp_futs[pp.submit(process_segment, s.id, s.object, cache_path(cache, s.id), out, job.profile, job.verify_lossless, plan.clip_frames, (plan.shape[0], plan.shape[1]), plan.fps, job.prefix)] = s
                 log(f"[{stamp()}] process   {s.id}")
         start_downloads(); start_processing()
         while dl_futs or pp_futs:
