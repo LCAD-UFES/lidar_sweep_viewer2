@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import cast
 import numpy as np
 from . import state
-from .state import INDEX_HEADER, IndexRow, State
+from .state import INDEX_HEADER, RANGE_BIN, IndexRow, State
 from .jsonio import from_dict
 from .source import Source, make_source, cache_path, available
 from .reader import top_range_frames
@@ -26,12 +26,21 @@ class Result:   # what a worker reports for one segment; merged into its State
     max_rss: int
     clip_bytes: list[int]
     rows: list[IndexRow]
+    range_counts: list[int]
+    no_return: int
+    grey_counts: list[int]
 
 def process_segment(sid: str, obj: str, path: str, output_dir: str, profile: str, clip_frames: int, shape: tuple[int, int], fps: float, prefix: str) -> Result:
     # worker process: parquet -> clips of clip_frames; the trailing partial clip is dropped (DESIGN.md)
     t0 = time.time()
-    frames = [(ts, render(r)) for ts, r in top_range_frames(path, shape)]
-    n_clips = len(frames) // clip_frames
+    ranges = top_range_frames(path, shape)
+    n_clips = len(ranges) // clip_frames
+    kept = np.stack([r for _, r in ranges[:n_clips * clip_frames]]) if n_clips else np.zeros(0, np.float32)   # the clips' pixels
+    returned = kept[kept >= 0]
+    range_counts = np.bincount(np.floor(returned / RANGE_BIN).astype(np.int64)) if returned.size else np.zeros(0, np.int64)
+    no_return = int(kept.size - returned.size); del kept, returned
+    frames = [(ts, render(r)) for ts, r in ranges]; del ranges
+    grey_counts = np.zeros(256, np.int64)
     f = parse(PROFILES[profile].decoded); (g,) = f.inputs
     v_of_g = evaluate(f, **{g: np.arange(256, dtype=np.float32)}).astype(np.float64)   # the profile's formula, one value per grey level
     rows: list[IndexRow] = []; clip_bytes: list[int] = []
@@ -40,12 +49,14 @@ def process_segment(sid: str, obj: str, path: str, output_dir: str, profile: str
         name, arr = "_".join(filter(None, [prefix, sid, f"{c:03d}"])) + ".mp4", np.stack([f for _, f in chunk])
         clip_bytes.append(encode(arr, os.path.join(output_dir, name), profile, fps))
         path = os.path.join(output_dir, name)
-        luma = np.abs(decode(path).astype(np.float64) - arr)                  # before vs after the decoder, as stored
+        y = decode(path); grey_counts += np.bincount(y.ravel(), minlength=256)
+        luma = np.abs(y.astype(np.float64) - arr)                             # before vs after the decoder, as stored
         rgb = np.abs(decode(path, rgb=True).astype(np.float64) - v_of_g[arr][..., None])   # as an RGB reader gets it, vs the formula
         errs = [int(cast(int, luma.max())), round(float(luma.mean()), 4), int(cast(int, rgb.max())), round(float(rgb.mean()), 4)]
         rows.append([name, sid, obj, c, round((chunk[0][0] - frames[0][0]) / 1e6, 6), chunk[0][0], chunk[-1][0], profile, *errs])   # start: after the segment's first sweep
     return Result(len(frames), n_clips, len(frames) - n_clips * clip_frames, time.time() - t0,
-                  resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, clip_bytes, rows)
+                  resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, clip_bytes, rows,
+                  [int(c) for c in range_counts], no_return, [int(c) for c in grey_counts])
 
 def download(src: Source, obj: str, dst: str) -> float:
     t0 = time.time(); src.fetch(obj, dst)
@@ -125,7 +136,9 @@ def run(plan: Plan, log: Log = print, src: Source | None = None) -> Plan:
                     if len(measurements) == 1:
                         calibrate(plan, measurements); log("\n" + format_plan(plan, skip=done) + "\n")
             start_downloads(); start_processing()
-    log(f"[{stamp()}] report    {report.write(plan, {s.id: state.load(out, s.id) for s in plan.segments}, failed, level_check, log)}")
+    states = {s.id: state.load(out, s.id) for s in plan.segments}
+    log(f"[{stamp()}] segments  {report.write_segments_csv(plan, states)}")
+    log(f"[{stamp()}] report    {report.write(plan, states, failed, level_check, log)}")
     if to_download: raise RuntimeError(f"cache budget could not fit the remaining segments: {[s.id for s in to_download]}")
     if failed: raise RuntimeError(f"{len(failed)} segment(s) failed: {failed}")
     log(f"[{stamp()}] all {len(done)} segments done; index at {os.path.join(out, 'index.csv')}")

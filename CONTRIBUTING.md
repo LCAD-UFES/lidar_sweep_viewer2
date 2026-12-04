@@ -19,10 +19,10 @@ lidar_sweep_viewer2/
     reader.py             Waymo v2 layout, SENSOR and FIELD (report text from the constants); scan(): parquet -> [(timestamp, height, width)] of every TOP sweep; top_range_frames(): parquet -> [(timestamp, range float32 [H, W])]
     render.py             GREY, the range -> grey formula as text, and its interpreter: parse(), evaluate() (float32), latex(), levels() (thresholds); render()
     fields.py             FIELDS: every report value, one name for job key / plan attribute / template placeholder; check()
-    report.py             the report: values from the plan, states and formula; fill() the template; write() <run name>.tex and compile it with tectonic
+    report.py             the report: values from the plan, states and formula; fill() the template; write() compiles it with tectonic into <run name>.pdf; write_segments_csv(): segments_clips.csv
     report_template.tex   the report's LaTeX, placeholders <<name>> as declared in fields.py
     encoder.py            PROFILES, encode() (raw grey -> ffmpeg -> mp4), decode() (mp4 -> luma), ffmpeg_path()
-    state.py              State dataclass; load()/save()/update(): one JSON per segment, atomic
+    state.py              State dataclass (with the histogram counts, RANGE_BIN); load()/save()/update(): one JSON per segment, atomic
   tests/                  unittest: test_render, test_encoder, test_planner (synthetic parquet: refusals, fps, a full run), test_oracle (needs LSV2_ORACLE_PNG/PARQUET)
   jobs/                   example.json, segments.txt
   _install/               conda.sh + deps.<host>.tsv: manifest-driven installer
@@ -46,9 +46,9 @@ plan.json ──run──▶ main loop (one thread)
      │        encoder.encode(chunk, run/<id>_<clip>.mp4, profile, fps) ─▶ [encoder.decode == chunk if lossless]
      │   on worker completion: delete the parquet if the pipeline fetched it; state.update(done, rows=...)
      │                         write_index(run) from all state files; after the first: planner.calibrate() + format_plan()
-     │   before the first segment: encoder.check_levels(profile) (informational); after the last: report.write() -> <run name>.tex, <run name>.pdf
+     │   before the first segment: encoder.check_levels(profile) (informational); after the last: report.write_segments_csv(), report.write() -> <run name>.pdf
      ▼
-run = <output_dir>/[<prefix>_]<timestamp>: <id>_<clip>.mp4, <run name>.pdf and .tex, index.csv, state/<id>.json
+run = <output_dir>/[<prefix>_]<timestamp>: <id>_<clip>.mp4, <run name>.pdf, segments_clips.csv, index.csv, state/<id>.json
 ```
 
 What depends on what: `cli` -> `config`, `planner`, `runner`; `planner` -> `config`, `source`, `reader`, `jsonio`; `runner` -> `source`, `reader`, `render`, `encoder`, `state`, `planner`, `jsonio`, `report`; `report` -> `fields`, `planner`, `render`, `encoder`, `reader`, `state`; `fields` -> `config`, `planner`; `config` -> `encoder` (profile names), `jsonio`; `state` -> `jsonio`; `encoder`, `jsonio`, `reader`, `render` and `source` import nothing else from the package, and `reader`, `render`, `encoder`, `state` do not import each other, so each can be tested alone.

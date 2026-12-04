@@ -13,6 +13,8 @@
 \usepackage{xurl}
 \usepackage[colorlinks,urlcolor=link,linkcolor=link]{hyperref}
 \urlstyle{same}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18, tick label style={font=\scriptsize}, label style={font=\footnotesize}}   % compat 1.18: a bar width without unit is in axis units
 \usepackage{titlesec}
 \titleformat*{\section}{\large\bfseries}
 \titlespacing*{\section}{0pt}{9pt}{2pt}
@@ -29,6 +31,8 @@
 \definecolor{good}{rgb}{0.0,0.50,0.15}
 \definecolor{bad}{rgb}{0.75,0.05,0.05}
 \definecolor{link}{rgb}{0.05,0.25,0.60}
+\definecolor{bars}{rgb}{0.25,0.42,0.68}
+\definecolor{category}{gray}{0.45}   % a histogram bin that is a category (no return), not an interval
 \arrayrulecolor{rulegrey}
 \setlength{\arrayrulewidth}{0.6pt}
 \begin{document}
@@ -50,8 +54,8 @@ Sensor & <<sensor>> \\
 Field & <<field>> \\
 Frame size & <<width>> $\times$ <<height>> pixels \\
 Clip length & <<clip_frames>> frames \\
-Sweep rate & <<sweep_rate>> \\
-Frame rate & <<fps>> fps (<<fps_from>>) \\
+LiDAR sweep rate & <<sweep_rate>> \\
+Clip frame rate & <<fps>> fps \\
 Encoding & <<codec>> \\
 Profile & \texttt{<<profile>>} \\
 \end{tabular}}
@@ -97,6 +101,18 @@ Conversion error of the clips, decoded against encoded, over all clips:
 Result: <<level_result>>.
 
 \clearpage
+\section*{Histograms}
+Over the <<histogram_pixels>> pixels of the <<clip_count>> clips (dropped sweeps are not counted).
+
+\noindent\begin{minipage}[t]{0.5\linewidth}\centering
+<<range_histogram>>\par
+\footnotesize Range read, bins of <<range_bin>> m, and on the right the pixels without a return, <<no_return>>; as a share of all pixels.
+\end{minipage}%
+\begin{minipage}[t]{0.5\linewidth}\centering
+<<grey_histogram>>\par
+\footnotesize Grey levels decoded from the clips, one bin per level, as a share of all pixels.
+\end{minipage}
+
 \section*{Segments and clips}
 <<segment_count>> segments, <<clip_count>> clips, <<dropped_frames>> sweeps dropped. Failed segments: <<failed_segments>>.
 Clip errors, decoded against encoded, over the clip's pixels: <<clip_legend>>.
@@ -104,7 +120,7 @@ Clip errors, decoded against encoded, over the clip's pixels: <<clip_legend>>.
 {\footnotesize\setlength{\tabcolsep}{3pt}
 \begin{longtable}{|r|p{54mm}|p{17mm}|r|r|r|r|r|}
 \hline
-\rowcolor{outerhead}\bfseries \# & \bfseries segment & \bfseries folder & \bfseries sweeps & \bfseries length [s] & \bfseries sweep rate [Hz] & \bfseries clips & \bfseries dropped \\ \hline
+\rowcolor{outerhead}\rule{0pt}{19pt}\bfseries \# &\bfseries segment & \bfseries folder & \bfseries sweeps & \bfseries length [s] & \bfseries sweep rate [Hz] & \bfseries clips & \bfseries\shortstack[r]{dropped\\sweeps} \\ \hline
 \endhead
 <<segment_table>>
 \end{longtable}}

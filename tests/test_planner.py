@@ -3,8 +3,9 @@
 import csv, os, shutil, tempfile, unittest
 from typing import BinaryIO, cast, override
 import numpy as np, pyarrow as pa, pyarrow.parquet as pq
+from lsv2 import report, state
 from lsv2.config import Job
-from lsv2.encoder import decode
+from lsv2.encoder import check_levels, decode
 from lsv2.planner import Refused, make_plan, warnings
 from lsv2.reader import TS, LASER, VALUES, SHAPE, TOP_LASER
 from lsv2.runner import run
@@ -63,9 +64,25 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(os.listdir(job.cache_dir), [])   # fetched by the pipeline, deleted after processing
         with open(os.path.join(plan.run_dir, "index.csv")) as f: starts = [float(r[4]) for r in list(csv.reader(f))[1:]]
         self.assertEqual(starts, [0.0, 0.3, 0.0, 0.3, 0.6])   # 3 sweeps per clip, 0.1 s apart
-        with open(os.path.join(plan.run_dir, os.path.basename(plan.run_dir) + ".tex")) as f: tex = f.read()
-        self.assertNotIn("<<", tex); self.assertIn(r"\dfrac{256\,r}{75}", tex); self.assertIn("synthetic test segments", tex)
+        name = os.path.basename(plan.run_dir)
+        delivered = {f for f in os.listdir(plan.run_dir) if f.startswith(name) or f.startswith(".report-")}
+        self.assertEqual(delivered, {name + ".pdf"} if report.tectonic_path() else {name + ".tex"})   # the PDF alone, or the LaTeX without tectonic
+        states = {s.id: state.load(plan.run_dir, s.id) for s in plan.segments}
+        with open(report.TEMPLATE) as f: tex = report.fill(f.read(), report.values(plan, states, [], check_levels(job.profile)))   # what was compiled
+        self.assertNotIn("<<", tex); self.assertIn("Clip frame rate & 10 fps \\\\", tex); self.assertIn("LiDAR sweep rate", tex)
+        self.assertIn(r"start [frames]", tex); self.assertIn(r"t\_b\_002.mp4}} & +6 &", tex)   # clip 3 of b starts after 2 x 3 sweeps
+        with open(os.path.join(plan.run_dir, report.SEGMENTS_CSV)) as f: table = list(csv.reader(f))
+        self.assertEqual(table[0], report.SEGMENTS_CSV_HEADER)
+        clips_of: dict[str, list[str]] = {}
+        for url, clip, *_ in table[1:]: clips_of.setdefault(url, []).append(clip)
+        self.assertEqual(clips_of, {src.resolve("a")[0]: ["t_a_000.mp4", "t_a_001.mp4"], src.resolve("b")[0]: ["t_b_000.mp4", "t_b_001.mp4", "t_b_002.mp4"]})
+        self.assertEqual([r[10] for r in table[1:]], ["0", "3", "0", "3", "6"])   # clip_start_frame; self.assertIn(r"\dfrac{256\,r}{75}", tex); self.assertIn("synthetic test segments", tex)
         self.assertIn("Lossless conversion", tex); self.assertIn("conversion loss measured zero", tex); self.assertIn("t\\_a\\_001.mp4", tex)
+        for sid, clips in (("a", 2), ("b", 3)):   # histograms count exactly the clips' pixels
+            st = state.load(plan.run_dir, sid); pixels = clips * 3 * 8 * 16
+            self.assertEqual((sum(st.grey_counts), len(st.grey_counts), sum(st.range_counts) + st.no_return), (pixels, 256, pixels))
+            self.assertGreater(st.no_return, 0)   # the synthetic ranges start at -1
+        self.assertIn(r"\section*{Histograms}", tex); self.assertIn("relative frequency", tex); self.assertIn(f"{(2 + 3) * 3 * 8 * 16:,} pixels", tex)
 
     def test_mismatched_sweeps_refuse_the_job(self) -> None:
         job, src = self.job({"a": [(8, 16)] * 6, "b": [(8, 16)] * 2 + [(4, 16)] * 2 + [(8, 16)] * 2, "c": [(4, 32)] * 3})

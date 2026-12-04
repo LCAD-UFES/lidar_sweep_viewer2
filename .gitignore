@@ -8,3 +8,4 @@ plan.json
 *.plan.json
 .*/
 scratchpad/
+.scratchpad/

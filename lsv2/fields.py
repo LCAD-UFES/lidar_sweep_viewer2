@@ -30,7 +30,6 @@ FIELDS: list[Field] = [
     Field("clip_frames", "plan"),
     Field("sweep_rate", "run"),
     Field("fps", "plan"),
-    Field("fps_from", "run"),            # Plan.fps_from, as words
     Field("codec", "run"),
     Field("profile", "job"),
     # range to grey level
@@ -47,6 +46,12 @@ FIELDS: list[Field] = [
     Field("level_rows", "run", latex=True),
     Field("level_result", "run", latex=True),
     Field("clip_errors", "run", latex=True),
+    # histograms
+    Field("histogram_pixels", "run"),
+    Field("range_bin", "run"),
+    Field("no_return", "run", latex=True),
+    Field("range_histogram", "run", latex=True),
+    Field("grey_histogram", "run", latex=True),
     # segments and clips
     Field("segment_count", "run"),
     Field("clip_count", "run"),
