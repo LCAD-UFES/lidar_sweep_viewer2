@@ -16,7 +16,7 @@ All inputs live in a single JSON file the user writes; nothing is passed as loos
 - `cpu_workers`, `memory_budget_bytes`, `gpu_budget` (must be 0; anything else is an error)
 - `output_dir`: one flat folder of videos
 - `profile`: `lossless` (default) or `lsv1-compat`
-- `verify_lossless`: default true; decode every lossless clip back and assert bit-exactness
+- `verify_lossless`: removed on 2026-11-29: every clip is decoded and its errors measured and reported, never used to stop a conversion
 - `download_parallel`: default 1 (a single stream already saturates a typical home link)
 - `clip_frames`, `fps` (added 2026-10-18 by request; changed 2026-11-29, see below): `clip_frames` required, `fps` optional; the compat profile's keyint follows the clip length
 - `prefix` (added 2026-10-18 by request; changed 2026-11-29): names the conversion folder `<output_dir>/[<prefix>_]<timestamp>` and prefixes every video name
@@ -44,13 +44,14 @@ No split of any kind: lsv2 converts point clouds to grey images to MP4 and stops
 
 1. download the segment into the cache (first segment alone, then overlapped with processing; a download starts only when its exact size fits the free cache budget)
 2. read the TOP lidar range image, first return, range channel, float32, for every frame; every sweep must have the size the plan recorded
-3. render uint8 grey: `r < 0 -> 0`, else `trunc(255 - r * 256 / 75)`, clamped to [0, 255] (provenance: lsv1 `utils.cpp::normalizar`, `meters = 75`; the constant is computed in code)
+3. render uint8 grey with the formula `GREY` (`lsv2/render.py`): `r < 0 -> 0`, else `floor(255 - 256 r / 75)`, clamped to [0, 255] (provenance: lsv1 `utils.cpp::normalizar`, `meters = 75`; see the change of 2026-11-29 below)
 4. encode clips of `clip_frames` frames tagged with `fps`, at the size of the sweeps; drop the trailing partial clip
-   - `lossless`: H.264 `-qp 0 -pix_fmt gray` (bit-exact through PyAV, verified per clip)
+   - `lossless`: H.264 `-qp 0 -pix_fmt gray` (bit-exact through PyAV, measured per clip)
    - `lsv1-compat`: libx264 `-crf 23 -g <clip_frames> -pix_fmt yuv420p` with the grey values kept raw in luma (see "Encoding facts")
    - the encoder is written here; no external script is a dependency
 5. delete the segment from the cache if the pipeline fetched it, which frees budget for the next download
-6. append to `index.csv` in the conversion folder: video file, segment id, source object path, clip index, first and last `timestamp_micros`, profile, verified flag; videos are named `[<prefix>_]<segment_id>_<clip:03d>.mp4`
+6. append to `index.csv` in the conversion folder: video file, segment id, source object path, clip index, start in seconds after the segment's first sweep, first and last `timestamp_micros`, profile, decoded-vs-encoded errors (luma and RGB, max and mean);
+7. at the end of `run` (and of every resumed `run`), write the report `<run name>.tex` and compile it to `<run name>.pdf` (the run name is the conversion folder's, `[<prefix>_]<timestamp>`); videos are named `[<prefix>_]<segment_id>_<clip:03d>.mp4`
 
 Out of scope: `train.csv`/`val.csv`/`test.csv`. That is the ML side's job (`LCAD-UFES/mae_st_lcad` builds its csvs in the `absolute_path label` format from a folder of videos). The output contract is a flat folder of videos plus the provenance index.
 
@@ -60,9 +61,19 @@ The frame size was a constant (64x2650) checked against every sweep, so any othe
 
 - Frame size is intrinsic to the data and not a job key. `plan` reads the timestamp and declared size of every TOP sweep of every segment (the key and shape columns only, through `Source.open`) and refuses the whole job if they are not all equal, naming each offending segment and its sweeps in time order: frames of different sizes would break the uniformity of the model's tubelets. `run` checks each sweep against the size recorded in the plan.
 - `clip_frames` is required and has no default; a job without it is refused with the minimum and maximum sweep count (and span in seconds) of its segments. Every clip has exactly `clip_frames` frames. Windowing or temporal augmentation is the downstream model's job: it asks for longer clips and samples within them.
-- `fps` is video metadata only; conversion ignores it. Precedence: the job's `fps`; else a rate the dataset or segment declares (Waymo declares 10 Hz in its paper, recorded in `reader.DECLARED_HZ`; no file field carries it); else the rate measured from the sweep timestamps (median interval); else 10. `plan` prints the measured rate and warns when the chosen one differs by over 1%, and warns about segments with missing sweeps (an interval over 1.5x the median). Measured on the 8 sample segments: 10.0012 Hz; segment `18403940760739364047_920_000_940_000` has a 300 ms gap.
+- `fps` is video metadata only; conversion ignores it. Precedence: the job's `fps`; else the sweep rate rounded to 0.01; else 10, with a warning (a video must carry a rate). The sweep rate is measured from the sweep timestamps (median interval) and no job key affects it; the report shows it apart from the video's frame rate. (Corrected the same day: a constant of 10 Hz quoted from the Waymo paper, briefly used as a "declared" rate, was removed: every value in the report must be obtainable by lsv2 alone.) `plan` warns about segments with missing sweeps (an interval over 1.5x the median). Measured on the 8 sample segments: 10.0012 Hz; segment `18403940760739364047_920_000_940_000` has a 300 ms gap.
 - Every conversion writes into its own folder `<output_dir>/[<prefix>_]<timestamp of the plan>`; a resumed `run` of the same plan continues there. This replaces slices sharing one flat folder and one `index.csv`.
 - Scanning is latency-bound: `Blob.open()` prefetches 40 MiB per seek (18.6 s per segment), plain HTTP range requests take ~2.5 s (9 requests), and `plan` looks at 16 segments at a time.
+
+## Change of 2026-11-29 (by request): conversion report, formula language
+
+- Every conversion writes a report: `lsv2/report_template.tex` filled in by `lsv2/report.py` and compiled by `tectonic` (one 6 MB binary on conda-forge for x86_64 and aarch64; it fetches the LaTeX files it needs on first use and caches them). Without `tectonic`, or if it fails, the `.tex` is still written and the run is not failed. The per-clip CSV complement is `index.csv`, which gains `start_seconds`.
+- New job keys: `provenance` (required, no default; free text: dataset, version, URL, bucket) and `machine` (optional; blank in the report when absent).
+- One name per value: `lsv2/fields.py` declares every report value with its origin (job key, plan attribute, or computed for the report) under the same name the template uses as a placeholder; the attributes are checked by introspection and the placeholders against the declarations, both ways.
+- The grey mapping is written once, as text in a closed expression language (`GREY` in `lsv2/render.py`), and both executed and typeset from it, so the report cannot show another formula. The language is pointwise and closed (numbers, named constants, arithmetic, one comparison, conditional expressions, a fixed function table); algorithms (loops, state, neighbourhoods) are out of it by design, since they have no formula to show. The thresholds in the report are computed by bisection over the float32 values of the formula as executed.
+- The executed form changed from lsv1's order of operations, `255 - r * 100 / (75 * 100 / 256)`, to `255 - 256 r / 75`, the form the formula is published in. Measured over all float32 values of r in [0, 80] m: the two differ at 21 values, by one grey level, each within 3 µm of a level boundary; both float32 forms lag the exact real-arithmetic step by a few µm at level boundaries. Judged negligible against the sensor's centimetre precision.
+- Every value in the report is computed by lsv2; the template holds fixed labels only. Its sections: the conversion (name, machine, start, end, duration), the parameters (provenance, sensor, field, frame size, clip length, sweep rate, frame rate, encoding, profile), range to grey level (formula, variables, thresholds), grey level to image data (each profile carries a formula in the same language for what an RGB reader gets back: the identity for `lossless`; for `lsv1-compat` the limited-range expansion of ITU-R BT.601 with the truncation the decoder applies, `floor(255 (g - 16) / 219)` clamped, measured to match all 256 levels), level check, and the segments with a sub-table of their clips (exact file name, start, conversion errors).
+- Levels check, informational only, for every profile (it never stops a conversion and no other check does; a failure is a warning and shows in the report): at the start of every run all 256 grey levels are encoded with the profile's pixel format and range without compression loss and decoded with the machine's ffmpeg and PyAV; luma must equal g and R, G, B must equal v of the profile's formula, exactly (both sides are integers, so no tolerance), and the formula's float32 evaluation is checked against rational arithmetic on the same 256 values. Then every clip is measured before vs after the decoder: decoded luma against g and decoded RGB against v, max and mean, in `index.csv` and the report; for a lossy profile that is the compression loss. `lsv1-compat` is kept working but no longer drives design decisions.
 
 ## Data source decision (resolved 2026-10-17)
 
@@ -82,7 +93,7 @@ Toolchain (all conda-forge, pinned in `_install/deps.linux-x86_64.tsv`): python 
 
 - unit test of the render formula on synthetic ranges (`tests/test_render.py`)
 - encoder round trip: lossless bit-exact, compat keeps full range (`tests/test_encoder.py`)
-- oracle: lsv1 sample PNGs against the v2 render, bit-exact (`tests/test_oracle.py`, needs the sample files)
+- oracle: lsv1 sample PNGs against the v2 render, bit-exact (`tests/test_oracle.py`, needs the sample files; since 2026-11-29 a mismatch is possible at the 21 float32 ranges where the two orders of operations differ)
 - empirical checks on the first real segment: invalid-pixel value, 64x2650 grid, orientation
 - reproduction check against the lsv1 reference videos: not possible, their source segment is unknown
 - first-run job: the 8 sample segments (`jobs/segments.txt`), the only ones with lsv1 output to compare against

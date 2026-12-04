@@ -6,15 +6,14 @@ from dataclasses import asdict, dataclass
 from typing import cast
 from .config import Job, FALLBACK_FPS, INITIAL_THROUGHPUT, INITIAL_SECONDS_PER_SEGMENT, INITIAL_WORKER_BYTES, INITIAL_BYTES_PER_PIXEL
 from .source import Source, make_source, cache_path, available
-from .reader import DECLARED_HZ, Sweep, scan
+from .reader import Sweep, scan
 from .jsonio import from_dict
 
 MB = 1e6
 SCAN_THREADS = 16   # one segment's resolve + scan is ~10 HTTP requests of a few kB: latency-bound, so segments are looked at concurrently
 LISTED = 20         # offending segments named in a refusal; the rest are counted
 GAP = 1.5           # an interval this many times the median means missing sweeps
-FPS_FROM = {"job": "set by the job", "dataset": "declared by the dataset", "sweeps": "measured from the sweep timestamps",
-            "fallback": "fallback: nothing declares a rate and the sweeps cannot be timed"}
+FPS_FROM = {"job": "set by the job", "sweeps": "sweep rate, rounded to 0.01", "fallback": "fallback: no fps in the job and no measurable sweep rate"}
 
 class Refused(ValueError): pass   # the job cannot be planned; the message is for the user
 
@@ -46,7 +45,8 @@ class Plan:
     shape: list[int]     # [height, width] that every sweep of every segment declares
     fps: float           # written to the video metadata only
     fps_from: str        # a FPS_FROM key
-    sweep_hz: float      # measured from the timestamps; 0 when not measurable
+    sweep_hz: float      # sweep rate, measured from the timestamps (median interval); 0 when not measurable; no job key affects it
+    source_root: str     # Source.root(): segment folders are reported relative to it
     run_dir: str         # <output_dir>/[<prefix>_]<plan timestamp>: this conversion's videos, index.csv and state/
     segments: list[Segment]
     calibration: Calibration
@@ -92,13 +92,12 @@ def make_plan(job: Job, src: Source | None = None) -> Plan:
     if too_big: raise Refused(f"cache_budget_bytes smaller than a single segment: {too_big}")
     pooled = [d for v in intervals.values() for d in v]
     sweep_hz = 1e6 / statistics.median(pooled) if pooled else 0.0
-    fps, fps_from = (job.fps, "job") if job.fps is not None else (DECLARED_HZ, "dataset") if DECLARED_HZ is not None \
-        else (round(sweep_hz, 2), "sweeps") if sweep_hz else (FALLBACK_FPS, "fallback")
+    fps, fps_from = (job.fps, "job") if job.fps is not None else (round(sweep_hz, 2), "sweeps") if sweep_hz else (FALLBACK_FPS, "fallback")
     _, h, w = next(iter(sweeps.values()))[0]
     created = time.time()
     run_dir = os.path.join(job.output_dir, "_".join(filter(None, [job.prefix, time.strftime("%Y%m%d-%H%M%S", time.localtime(created))])))
     cal = Calibration(False, INITIAL_THROUGHPUT, INITIAL_SECONDS_PER_SEGMENT, INITIAL_WORKER_BYTES, INITIAL_BYTES_PER_PIXEL[job.profile] * clip_frames * h * w)
-    return Plan(job, clip_frames, [h, w], fps, fps_from, sweep_hz, run_dir, segments, cal, created)
+    return Plan(job, clip_frames, [h, w], fps, fps_from, sweep_hz, source.root(), run_dir, segments, cal, created)
 
 def dims(hw: tuple[int, int]) -> str: return f"{hw[0]}x{hw[1]}"
 
@@ -170,8 +169,7 @@ def warnings(plan: Plan) -> list[str]:
     out: list[str] = []
     gaps = [s.id for s in plan.segments if s.interval_micros and s.max_interval_micros > GAP * s.interval_micros]
     if gaps: out.append(f"WARNING: {len(gaps)} segment(s) have an interval over {GAP}x their median (missing sweeps; frames are not evenly spaced in time): {', '.join(gaps[:LISTED])}")
-    if plan.fps_from != "sweeps" and plan.sweep_hz and abs(plan.fps - plan.sweep_hz) > 0.01 * plan.sweep_hz:
-        out.append(f"WARNING: fps {plan.fps:g} ({FPS_FROM[plan.fps_from]}) differs from the measured sweep rate {plan.sweep_hz:.2f} Hz by more than 1%")
+    if plan.fps_from == "fallback": out.append(f"WARNING: videos are tagged {plan.fps:g} fps ({FPS_FROM[plan.fps_from]}); set fps in the job")
     return out
 
 def format_plan(plan: Plan, skip: Collection[str] = ()) -> str:

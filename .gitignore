@@ -7,3 +7,4 @@ _install/lock.*.txt
 plan.json
 *.plan.json
 .*/
+scratchpad/

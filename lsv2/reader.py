@@ -6,10 +6,13 @@ import numpy as np, numpy.typing as npt, pyarrow as pa, pyarrow.parquet as pq
 
 # Waymo Open Dataset v2 lidar component (https://github.com/waymo-research/waymo-open-dataset, v2 parquet schema)
 TS, LASER = "key.frame_timestamp_micros", "key.laser_name"
-VALUES, SHAPE = "[LiDARComponent].range_image_return1.values", "[LiDARComponent].range_image_return1.shape"
-TOP_LASER = 1       # dataset.proto LaserName: TOP = 1 of 5 lasers, one parquet row each per frame
-RANGE_CHANNEL = 0   # range image channels: range, intensity, elongation, is_in_no_label_zone
-DECLARED_HZ: float | None = 10.0   # sweep rate the dataset declares: 10 Hz (Sun et al., CVPR 2020, the Waymo Open Dataset paper); no file field carries it
+LASER_NAMES = {1: "TOP", 2: "FRONT", 3: "SIDE_LEFT", 4: "SIDE_RIGHT", 5: "REAR"}   # dataset.proto LaserName; one parquet row each per frame
+CHANNELS = ("range", "intensity", "elongation", "is_in_no_label_zone")             # range image channels, in order
+TOP_LASER, RETURN, RANGE_CHANNEL = 1, 1, 0
+VALUES, SHAPE = (f"[LiDARComponent].range_image_return{RETURN}.{part}" for part in ("values", "shape"))
+# report text, derived from the constants above so that it names exactly what is read
+SENSOR = f"{LASER_NAMES[TOP_LASER]} lidar"
+FIELD = f"{CHANNELS[RANGE_CHANNEL]}, {('first', 'second')[RETURN - 1]} return"
 
 Sweep = tuple[int, int, int]                  # (timestamp_micros, height, width) as the file declares it
 Frame = tuple[int, npt.NDArray[np.float32]]   # (timestamp_micros, range in metres [H, W]; -1 = no return)

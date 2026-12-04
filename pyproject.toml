@@ -15,6 +15,9 @@ lsv2 = "lsv2.cli:main"
 [tool.setuptools.packages.find]
 include = ["lsv2*"]
 
+[tool.setuptools.package-data]
+lsv2 = ["report_template.tex"]
+
 [tool.basedpyright]
 # The bar for this repository: `basedpyright` reports nothing in the editor's default mode.
 typeCheckingMode = "recommended"

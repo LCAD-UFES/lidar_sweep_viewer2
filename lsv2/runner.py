@@ -6,15 +6,15 @@ from dataclasses import asdict, dataclass
 from typing import cast
 import numpy as np
 from . import state
-from .state import IndexRow, State
+from .state import INDEX_HEADER, IndexRow, State
 from .jsonio import from_dict
 from .source import Source, make_source, cache_path, available
 from .reader import top_range_frames
-from .render import render
-from .encoder import encode, decode
+from .render import evaluate, parse, render
+from .encoder import PROFILES, encode, decode, check_levels
+from . import report
 from .planner import Plan, Segment, Measurement, effective_workers, calibrate, format_plan
 
-INDEX_HEADER = ["video", "segment", "source", "clip", "first_timestamp_micros", "last_timestamp_micros", "profile", "verified"]
 Log = Callable[[str], object]
 
 @dataclass
@@ -27,21 +27,23 @@ class Result:   # what a worker reports for one segment; merged into its State
     clip_bytes: list[int]
     rows: list[IndexRow]
 
-def process_segment(sid: str, obj: str, path: str, output_dir: str, profile: str, verify: bool, clip_frames: int, shape: tuple[int, int], fps: float, prefix: str) -> Result:
+def process_segment(sid: str, obj: str, path: str, output_dir: str, profile: str, clip_frames: int, shape: tuple[int, int], fps: float, prefix: str) -> Result:
     # worker process: parquet -> clips of clip_frames; the trailing partial clip is dropped (DESIGN.md)
     t0 = time.time()
     frames = [(ts, render(r)) for ts, r in top_range_frames(path, shape)]
     n_clips = len(frames) // clip_frames
+    f = parse(PROFILES[profile].decoded); (g,) = f.inputs
+    v_of_g = evaluate(f, **{g: np.arange(256, dtype=np.float32)}).astype(np.float64)   # the profile's formula, one value per grey level
     rows: list[IndexRow] = []; clip_bytes: list[int] = []
     for c in range(n_clips):
         chunk = frames[c * clip_frames:(c + 1) * clip_frames]
         name, arr = "_".join(filter(None, [prefix, sid, f"{c:03d}"])) + ".mp4", np.stack([f for _, f in chunk])
         clip_bytes.append(encode(arr, os.path.join(output_dir, name), profile, fps))
-        verified = ""
-        if profile == "lossless" and verify:
-            if not np.array_equal(decode(os.path.join(output_dir, name)), arr): raise RuntimeError(f"{name}: lossless round trip is not bit-exact")
-            verified = "yes"
-        rows.append([name, sid, obj, c, chunk[0][0], chunk[-1][0], profile, verified])
+        path = os.path.join(output_dir, name)
+        luma = np.abs(decode(path).astype(np.float64) - arr)                  # before vs after the decoder, as stored
+        rgb = np.abs(decode(path, rgb=True).astype(np.float64) - v_of_g[arr][..., None])   # as an RGB reader gets it, vs the formula
+        errs = [int(cast(int, luma.max())), round(float(luma.mean()), 4), int(cast(int, rgb.max())), round(float(rgb.mean()), 4)]
+        rows.append([name, sid, obj, c, round((chunk[0][0] - frames[0][0]) / 1e6, 6), chunk[0][0], chunk[-1][0], profile, *errs])   # start: after the segment's first sweep
     return Result(len(frames), n_clips, len(frames) - n_clips * clip_frames, time.time() - t0,
                   resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, clip_bytes, rows)
 
@@ -65,6 +67,12 @@ def run(plan: Plan, log: Log = print, src: Source | None = None) -> Plan:
     os.makedirs(out, exist_ok=True); os.makedirs(cache, exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = ""   # gpu_budget is 0 by contract: no worker may see a GPU
     source = src or make_source(job.source)   # src: injected by tests
+    started = os.path.join(out, report.STARTED)   # the first run's start, kept across resumes; the report's conversion time
+    if not os.path.exists(started):
+        with open(started, "w") as f: _ = f.write(f"{time.time()}\n")
+    level_check = check_levels(job.profile)
+    log(f"[{stamp()}] level check: " + ", ".join(f"{label.replace('$', '')}: {n}/256, max |d| {e:g}" for label, n, e in level_check.rows))
+    if not level_check.passed: log(f"[{stamp()}] WARNING: level check failed: this machine's ffmpeg/PyAV does not give the grey levels back as the profile's formula says; the conversion goes on, see the report")
     done = {s.id for s in plan.segments if state.load(out, s.id).status == "done"}
     ready: deque[Segment] = deque(); to_download: deque[Segment] = deque()
     for s in plan.segments:
@@ -88,7 +96,7 @@ def run(plan: Plan, log: Log = print, src: Source | None = None) -> Plan:
         def start_processing() -> None:
             while ready and len(pp_futs) < workers:
                 s = ready.popleft(); state.update(out, s.id, status="processing")
-                pp_futs[pp.submit(process_segment, s.id, s.object, cache_path(cache, s.id), out, job.profile, job.verify_lossless, plan.clip_frames, (plan.shape[0], plan.shape[1]), plan.fps, job.prefix)] = s
+                pp_futs[pp.submit(process_segment, s.id, s.object, cache_path(cache, s.id), out, job.profile, plan.clip_frames, (plan.shape[0], plan.shape[1]), plan.fps, job.prefix)] = s
                 log(f"[{stamp()}] process   {s.id}")
         start_downloads(); start_processing()
         while dl_futs or pp_futs:
@@ -117,6 +125,7 @@ def run(plan: Plan, log: Log = print, src: Source | None = None) -> Plan:
                     if len(measurements) == 1:
                         calibrate(plan, measurements); log("\n" + format_plan(plan, skip=done) + "\n")
             start_downloads(); start_processing()
+    log(f"[{stamp()}] report    {report.write(plan, {s.id: state.load(out, s.id) for s in plan.segments}, failed, level_check, log)}")
     if to_download: raise RuntimeError(f"cache budget could not fit the remaining segments: {[s.id for s in to_download]}")
     if failed: raise RuntimeError(f"{len(failed)} segment(s) failed: {failed}")
     log(f"[{stamp()}] all {len(done)} segments done; index at {os.path.join(out, 'index.csv')}")

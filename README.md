@@ -1,6 +1,6 @@
 # lidar_sweep_viewer2 (`lsv2`)
 
-Converts Waymo Open Dataset lidar sweeps into the video dataset that `LCAD-UFES/mae_st_lcad` trains on: each 20 s segment becomes short greyscale H.264 clips of the TOP lidar range image, all of the same number of frames (set in the job) and of the size the sweeps declare (2650x64 for Waymo). It reproduces, bit-exact, the range images that the first-generation pipeline `LCAD-UFES/lidar_sweep_viewer` ("lsv1") produced, and it replaces that pipeline. `CONTRIBUTING.md` covers the internals; `DESIGN.md` is the design record.
+Converts Waymo Open Dataset lidar sweeps into the video dataset that `LCAD-UFES/mae_st_lcad` trains on: each 20 s segment becomes short greyscale H.264 clips of the TOP lidar range image, all of the same number of frames (set in the job) and of the size the sweeps declare (2650x64 for Waymo). Every conversion also writes a report (PDF) stating exactly what was done: provenance, sensor and return, frame size, clip length, encoding, the range-to-grey formula and which segment produced which clip. It replaces the first-generation pipeline `LCAD-UFES/lidar_sweep_viewer` ("lsv1"), whose grey mapping it keeps. `CONTRIBUTING.md` covers the internals; `DESIGN.md` is the design record.
 
 ## What you need
 
@@ -96,15 +96,16 @@ lsv2 run plan.json                 # prints the plan, asks once, runs; --yes ski
 | `segments` | list of Waymo segment ids, or a path to a text file with one id per line (`jobs/segments.txt`) |
 | `cache_dir`, `cache_budget_bytes` | where segments wait for processing, and the most bytes `lsv2` may download into it at once |
 | `source` | see "Input datasets" |
-| `output_dir` | every conversion writes into its own folder inside it, `[<prefix>_]<timestamp>` (the time `plan` ran), holding the clips, `index.csv` and `state/` |
+| `provenance` | required: where the dataset comes from, for the report (for Waymo: the dataset name and version, its URL and the bucket) |
+| `machine` | optional: a nickname of the machine that converts, for the report; left blank when absent |
+| `output_dir` | every conversion writes into its own folder inside it, `[<prefix>_]<timestamp>` (the time `plan` ran), holding the clips, the report `<folder name>.pdf`, `index.csv` and `state/` |
 | `cpu_workers`, `memory_budget_bytes` | processing workers; the memory budget divided by the measured peak per worker caps the count. `0` = no memory cap |
 | `gpu_budget` | must be `0`: no stage uses a GPU, and workers run with the GPU hidden |
 | `profile` | `lossless` (default) or `lsv1-compat`, see "Encoding profiles" |
-| `verify_lossless` | decode every lossless clip back and abort unless it is bit-exact (default `true`, costs milliseconds) |
 | `download_parallel` | concurrent downloads (default 1; one stream already saturates a home link) |
 | `clip_frames` | required: the number of sweeps in every clip. Every clip has exactly that many; each segment's trailing remainder is dropped. Longer clips are how a downstream model gets room to sample shorter windows |
-| `fps` | the frame rate written in the video metadata; it changes nothing in the frames, which are consecutive sweeps whatever the rate. Optional: without it `lsv2` uses the rate the dataset or segment declares (Waymo: 10 Hz), else the rate measured from the sweep timestamps, else 10 |
-| (frame size) | not a key: it is what the sweeps declare, and `plan` checks that all of them agree. The grey mapping is the lsv1 formula and is not a parameter either |
+| `fps` | the frame rate written in the video metadata; it changes nothing in the frames, which are consecutive sweeps whatever the rate. Optional: without it `lsv2` uses the sweep rate measured from the timestamps, rounded to 0.01, else 10 with a warning. The sweep rate itself is reported separately and nothing in the job changes it |
+| (frame size) | not a key: it is what the sweeps declare, and `plan` checks that all of them agree. The grey mapping is not a job key either: it is the formula `GREY` in `lsv2/render.py` (see "Grey mapping and report") |
 | `prefix` | names the conversion folder and is prepended to every video name: for instance, `train` gives `train_<timestamp>/train_<segment>_<clip>.mp4`. Default empty |
 
 
@@ -117,7 +118,8 @@ Typical numbers on a 10 MB/s link: 17 s to download and 7 s to process one segme
 Everything goes to `<output_dir>/[<prefix>_]<timestamp>/`:
 
 - `[<prefix>_]<segment_id>_<clip>.mp4`: `clip_frames` consecutive sweeps of the segment in time order, grey, of the size the sweeps declare (2650x64 for Waymo), tagged with `fps`. The trailing partial clip of a segment is dropped (with 20-frame clips, a 198-frame segment gives 9 clips and 18 frames lost).
-- `index.csv`: `video, segment, source, clip, first_timestamp_micros, last_timestamp_micros, profile, verified`.
+- `<folder name>.pdf` (and its source `<folder name>.tex`), e.g. `train_20261129-173056.pdf`: the conversion report, see "Grey mapping and report". Without `tectonic` only the `.tex` is written.
+- `index.csv`: `video, segment, source, clip, start_seconds, first_timestamp_micros, last_timestamp_micros, profile, luma_max_error, luma_mean_error, rgb_max_error, rgb_mean_error`, one row per clip; `start_seconds` is the clip's start after the first sweep of its segment; the errors compare the decoded clip with what was encoded (luma against the grey levels, RGB against the profile's formula).
 - `state/`: one JSON per segment (status, sizes, timings, clip sizes, errors). Safe to delete after the run.
 
 `lsv2` makes no train/val/test split and writes no `train.csv`: that is the ML side's job (`mae_st_lcad` builds its csvs, format `absolute_path label`, from a folder of videos). A split is one job per slice with disjoint segments and a distinguishing `prefix`; each slice gets its own folder.
@@ -126,9 +128,15 @@ Everything goes to `<output_dir>/[<prefix>_]<timestamp>/`:
 
 | profile | ffmpeg | what the decoder sees |
 |---|---|---|
-| `lossless` | `libx264 -qp 0 -pix_fmt gray` | exactly the rendered grey values (verified per clip); PyAV's `rgb24` conversion returns R=G=B=Y with zero error. ~1.2 MB per 22-frame clip |
+| `lossless` | `libx264 -qp 0 -pix_fmt gray` | exactly the rendered grey values (measured per clip); PyAV's `rgb24` conversion returns R=G=B=Y with zero error. ~1.2 MB per 22-frame clip |
 | `lsv1-compat` | `scale=in_range=full:out_range=full,setrange=limited`, `libx264 -crf 23 -g <clip_frames> -pix_fmt yuv420p` | a file like the lsv1 reference videos: lossy (crf 23), grey values stored raw in luma with no range flag, same x264 settings (keyint = clip length, bframes 3, ref 3). ~0.77 MB per 22-frame clip, the same as the reference |
 
 The lsv1 reference videos carry the grey values raw in luma but no range flag, so a decoder that converts to RGB (as MAE-ST's PyAV path does) expands 16..235 to 0..255 and shifts values by up to 20 levels. `lsv1-compat` reproduces the file, and therefore that behaviour; `lossless` is tagged full range and comes through unchanged. Training on `lossless` therefore changes the input distribution relative to a run on lsv1 data. Choose knowingly.
 
-> **Provenance.** The grey image is lsv1's: `value = trunc(255 - range * 100 / resolution)` with `resolution = 75 * 100 / 256`, clamped to [0, 255], no return -> 0, applied to the first return of the TOP laser. `lsv2` computes it directly from the Perception v2 parquet instead of lsv1's tfrecord -> points -> `.bin` -> C++ viewer -> PNG chain, and the result is bit-exact against the lsv1 PNG sample (`tests/test_oracle.py`). The video settings come from forensics of the lsv1 reference videos, whose source segment is unknown. Details in `CONTRIBUTING.md`.
+## Grey mapping and report
+
+The range-to-grey mapping is written once, as `GREY` at the top of `lsv2/render.py`, in a small expression language: Python expression syntax restricted to numbers, named constants, arithmetic, one comparison, `a if condition else b` and a fixed list of functions (`floor`, `clamp`, `min`, `max`, `abs`, `sqrt`, `exp`, `log`), each line documented. That text is what converts every pixel (evaluated in float32, in the order written) and also what the report typesets, so the report cannot show a formula other than the one used. Today it is `g = 0` for `r < 0` (no return), else `clamp(floor(255 - 256 r / 75), 0, 255)`. Anything outside the language is refused when lsv2 starts.
+
+The report is `lsv2/report_template.tex` with every placeholder filled in and compiled by `tectonic`. Each placeholder has one name, the same as the job key or plan attribute it shows; `lsv2/fields.py` declares them all, and a template using an undeclared name (or missing a declared one) stops the report. Every value in it is computed by `lsv2`; the template holds fixed labels only. It states: the conversion (folder name, machine, start, end, duration); the provenance, sensor, field read, frame size, clip length, measured sweep rate, video frame rate and its origin, encoding and profile; the range-to-grey formula with its variables, constants and thresholds computed from the formula as executed; the grey-level-to-image formula of the profile (what an RGB reader gets back: the identity when lossless); the levels check, informational only (all 256 grey levels through this machine's encoder and decoder compared with the formula, plus the conversion error of the clips, decoded against encoded, and a one-line result: conversion loss measured zero or non-zero); and the segments in conversion order (folder, sweeps, length, sweep rate, clips, dropped sweeps), each heading a sub-table of its clips numbered from 1: exact file name, start, and max and mean of |ΔY| (decoded luma minus g) and |ΔRGB| (decoded R, G, B minus v). URLs in the text, such as those in `provenance`, are clickable links.
+
+> **Provenance.** The mapping comes from lsv1 (`utils.cpp::normalizar`, `meters = 75`), which computed `trunc(255 - range * 100 / resolution)` with `resolution = 75 * 100 / 256` in float32. `lsv2` evaluates the algebraically identical `floor(255 - 256 r / 75)`; in float32 the two orders of operations give a different grey level at 21 of the 1.1 billion float32 values of r between 0 and 80 m, each a single value within 3 µm of a level boundary (measured 2026-11-29). The video settings of `lsv1-compat` come from forensics of the lsv1 reference videos, whose source segment is unknown. Details in `CONTRIBUTING.md`.

@@ -3,7 +3,10 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import cast
 from .jsonio import from_dict
 
-IndexRow = list[str | int]   # one index.csv row: video, segment, source, clip, first_ts, last_ts, profile, verified
+INDEX_HEADER = ["video", "segment", "source", "clip", "start_seconds", "first_timestamp_micros", "last_timestamp_micros",
+                "profile", "luma_max_error", "luma_mean_error", "rgb_max_error", "rgb_mean_error"]
+# errors per clip, before vs after the decoder: decoded luma against g, decoded R, G, B against v = the profile's formula of g
+IndexRow = list[str | int | float]   # one index.csv row, in INDEX_HEADER order
 
 # one JSON per segment under <output_dir>/state/; status: listed -> downloading -> downloaded -> processing -> done | failed
 @dataclass

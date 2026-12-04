@@ -36,6 +36,9 @@ class GcsSource(Source):
     @override
     def open(self, obj: str, size: int) -> BinaryIO: return io.BufferedReader(_Ranges(self._blob(obj), size))
 
+    @override
+    def root(self) -> str: return f"gs://{self.bucket.name}"
+
 class _Ranges(io.RawIOBase):
     # one HTTP range request per read: Blob.open() prefetches 40 MiB per seek, and scanning the few kB of key and shape
     # columns of one segment took 18.6 s with it vs ~2.5 s (9 requests) like this (measured 2026-11-29)

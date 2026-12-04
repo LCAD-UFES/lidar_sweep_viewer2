@@ -9,11 +9,12 @@
     "component": "lidar",
     "credentials": "~/.config/gcloud/application_default_credentials.json"
   },
+  "provenance": "Waymo Open Dataset, Perception v2.0.1 (https://waymo.com/open), bucket gs://waymo_open_dataset_v_2_0_1",
+  "machine": null,
   "cpu_workers": 2,
   "memory_budget_bytes": 4000000000,
   "gpu_budget": 0,
   "profile": "lossless",
-  "verify_lossless": true,
   "download_parallel": 1,
   "clip_frames": 20,
   "fps": null,

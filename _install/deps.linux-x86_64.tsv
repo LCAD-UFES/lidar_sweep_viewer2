@@ -45,6 +45,7 @@ stage	package	version	arch	installer	source	flags	required	note
 10-core	ffmpeg	9.0.2	linux-x86_64	conda	channel=conda-forge	-	yes	Encoder (lsv2/encoder.py). conda-forge's default build is 'gpl' and includes libx264, which both profiles need; verify() checks libx264 and the gray pix_fmt.
 10-core	google-cloud-storage	3.17.0	any	conda	channel=conda-forge	-	yes	Lists and downloads segments from the Waymo bucket (lsv2/source/gcs.py).
 10-core	google-auth	2.62.0	any	conda	channel=conda-forge	-	yes	Loads the user-supplied credentials file (ADC or service account).
+10-core	tectonic	0.17.0	linux-x86_64	conda	channel=conda-forge	-	yes	Compiles the conversion report (lsv2/report.py) to PDF. A single 6 MB binary instead of a TeX distribution; fetches the LaTeX files it needs on first use and caches them in ~/.cache/Tectonic. Without it the report stays as report.tex.
 10-core	pillow	12.3.0	linux-x86_64	conda	channel=conda-forge	-	no	Only tests/test_oracle.py reads the legacy PNGs with it. Not needed to run.
 20-tools	google-cloud-sdk	589.0.0	linux-x86_64	conda	channel=conda-forge	-	yes	Provides 'gcloud auth application-default login', the one-time step that writes the credentials file lsv2 consumes. 122 MB; the only reason it is here.
 20-tools	tmux	latest	linux-x86_64	conda	channel=conda-forge	-	no	For long runs over SSH (README). Not a dependency.

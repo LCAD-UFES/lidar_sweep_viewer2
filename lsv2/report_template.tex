@@ -1,0 +1,112 @@
+% lsv2 conversion report. Every placeholder (a field name between doubled angle brackets) is filled in by lsv2/report.py;
+% the names are declared in lsv2/fields.py, and a mismatch either way stops the report. This file holds fixed labels only.
+\documentclass[10pt,a4paper]{article}
+\usepackage[hmargin=18mm,vmargin=14mm,includefoot]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{tgheros}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{amsmath,amssymb}
+\usepackage[italic,nolessnomore]{mathastext}   % digits and letters in formulas in the text font, so numbers look the same everywhere; < > stay math symbols
+\usepackage[table]{xcolor}
+\usepackage{array,longtable}
+\usepackage{xurl}
+\usepackage[colorlinks,urlcolor=link,linkcolor=link]{hyperref}
+\urlstyle{same}
+\usepackage{titlesec}
+\titleformat*{\section}{\large\bfseries}
+\titlespacing*{\section}{0pt}{9pt}{2pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\AtBeginDocument{\setlength{\abovedisplayskip}{4pt}\setlength{\belowdisplayskip}{4pt}}
+\pagestyle{plain}
+% tables: a full grid of light rules (0.6 pt: thinner rules vanish at some zoom levels); header shades differ only
+% enough to tell the levels apart
+\definecolor{rulegrey}{gray}{0.72}
+\definecolor{outerhead}{gray}{0.82}
+\definecolor{innerhead}{gray}{0.91}
+\definecolor{zebra}{gray}{0.955}
+\definecolor{good}{rgb}{0.0,0.50,0.15}
+\definecolor{bad}{rgb}{0.75,0.05,0.05}
+\definecolor{link}{rgb}{0.05,0.25,0.60}
+\arrayrulecolor{rulegrey}
+\setlength{\arrayrulewidth}{0.6pt}
+\begin{document}
+
+{\Large\bfseries LiDAR range-image video conversion report}\par
+\medskip
+
+{\renewcommand{\arraystretch}{1.25}
+\fbox{\begin{tabular}{@{}>{\bfseries}l>{\raggedright\arraybackslash}p{138mm}@{}}
+Conversion & <<run_name>> (lsv2 <<lsv2_version>>) \\
+Machine & <<machine>> \\
+Conversion time & <<conversion_time>> \\
+Dataset provenance & <<provenance>> \\
+\end{tabular}}
+
+\medskip
+\begin{tabular}{@{}>{\bfseries}p{36mm}>{\raggedright\arraybackslash}p{134mm}@{}}
+Sensor & <<sensor>> \\
+Field & <<field>> \\
+Frame size & <<width>> $\times$ <<height>> pixels \\
+Clip length & <<clip_frames>> frames \\
+Sweep rate & <<sweep_rate>> \\
+Frame rate & <<fps>> fps (<<fps_from>>) \\
+Encoding & <<codec>> \\
+Profile & \texttt{<<profile>>} \\
+\end{tabular}}
+
+\section*{Range to grey level}
+\[ <<grey_formula>> \]
+\begin{tabular}{@{}cl@{}}
+<<grey_variables>>
+\end{tabular}
+
+\medskip
+\begin{tabular}{|r|l|}
+\hline
+<<grey_thresholds>>
+\end{tabular}
+
+\section*{Grey level to image data}
+<<conversion_kind>><<image_reference>>
+\[ <<image_formula>> \]
+\begin{tabular}{@{}cl@{}}
+<<image_variables>>
+\end{tabular}
+
+\section*{Levels check}
+All 256 grey levels, encoded with \texttt{<<level_settings>>} and decoded on this machine:
+
+\begin{tabular}{|l|r|r|}
+\hline
+\rowcolor{innerhead}\bfseries comparison & \bfseries levels as expected & \bfseries max $|\Delta|$ \\ \hline
+<<level_rows>>
+\end{tabular}
+
+\bigskip
+Conversion error of the clips, decoded against encoded, over all clips:
+
+\begin{tabular}{|l|r|r|}
+\hline
+\rowcolor{innerhead}\bfseries difference & \bfseries max $|\Delta|$ & \bfseries mean $|\Delta|$ \\ \hline
+<<clip_errors>>
+\end{tabular}
+
+\medskip
+Result: <<level_result>>.
+
+\clearpage
+\section*{Segments and clips}
+<<segment_count>> segments, <<clip_count>> clips, <<dropped_frames>> sweeps dropped. Failed segments: <<failed_segments>>.
+Clip errors, decoded against encoded, over the clip's pixels: <<clip_legend>>.
+
+{\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{longtable}{|r|p{54mm}|p{17mm}|r|r|r|r|r|}
+\hline
+\rowcolor{outerhead}\bfseries \# & \bfseries segment & \bfseries folder & \bfseries sweeps & \bfseries length [s] & \bfseries sweep rate [Hz] & \bfseries clips & \bfseries dropped \\ \hline
+\endhead
+<<segment_table>>
+\end{longtable}}
+
+\end{document}
